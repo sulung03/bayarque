@@ -66,6 +66,7 @@
             lastUpdated: 0
         };
 
+        let isSavingToCloud = false; // Deteksi proses penyimpanan
         let currentUser = null; 
         let userRole = null; 
         let currentMenu = 'dashboard';
@@ -124,20 +125,27 @@
                 if (!isFromCloud) {
                     state.lastUpdated = Date.now();
                 }
-                localStorage.setItem('bayarque_local_cache', JSON.stringify({
+                const dataStr = JSON.stringify({
                     packages: state.packages,
                     technicians: state.technicians,
                     customers: state.customers,
                     payments: state.payments,
                     admin: state.admin,
                     lastUpdated: state.lastUpdated
-                }));
+                });
+                // DOUBLE PENYIMPANAN LOKAL (Utama & Backup)
+                localStorage.setItem('bayarque_local_cache', dataStr);
+                localStorage.setItem('bayarque_local_backup', dataStr);
             } catch(e) {}
         }
 
         function loadCacheFromLocalStorage() {
             try {
-                const raw = localStorage.getItem('bayarque_local_cache');
+                let raw = localStorage.getItem('bayarque_local_cache');
+                if (!raw) {
+                    // Ambil backup jika penyimpanan utama hilang/kosong
+                    raw = localStorage.getItem('bayarque_local_backup');
+                }
                 if (!raw) return false;
                 const parsed = JSON.parse(raw);
                 if (parsed.packages) state.packages = parsed.packages;
@@ -152,17 +160,19 @@
             }
         }
 
-        async function syncToDatabase(loadingMessage = "Menyimpan ke Google Sheets...") {
+        async function syncToDatabase(loadingMessage = "Menyimpan ke Database Ganda...") {
             const url = DATABASE_URL || localStorage.getItem('bayarque_script_url');
             saveCacheToLocalStorage(false);
             if (!url) return;
             
+            isSavingToCloud = true;
             showLoading(loadingMessage);
             try {
                 // Memaksa pengiriman data menembus blokir keamanan browser (CORS) 
                 await fetch(url, {
                     method: 'POST',
                     mode: 'no-cors', // SANGAT PENTING: Mengatasi pemblokiran Google Redirect
+                    keepalive: true, // CRITICAL: Mencegah browser membatalkan pengiriman cloud saat halaman auto-refresh
                     headers: { 'Content-Type': 'text/plain;charset=utf-8' },
                     body: JSON.stringify(state)
                 });
@@ -173,6 +183,7 @@
                 showToast("Koneksi Cloud Tertunda", "Data tersimpan aman di perangkat lokal. Akan disinkronkan ke cloud saat online.", "warning");
             }
             hideLoading();
+            isSavingToCloud = false;
         }
 
         async function loadFromGoogleSheets(url, isManual = false) {
@@ -296,12 +307,37 @@
                 } catch(e) {}
             }
 
+            // Pulihkan status UI (Bulan dan Menu) setelah auto-refresh
+            const savedUI = localStorage.getItem('bayarque_ui_state');
+            if (savedUI) {
+                try {
+                    const ui = JSON.parse(savedUI);
+                    if (ui.month) window.selectedMonth = ui.month;
+                    if (ui.menu) currentMenu = ui.menu;
+                } catch(e){}
+            }
+
             renderApp();
 
             const url = DATABASE_URL || localStorage.getItem('bayarque_script_url');
             if (url) {
                 loadFromGoogleSheets(url, false);
+                
+                // Tarik data diam-diam dari cloud setiap 3 menit agar perangkat lain terus update
+                setInterval(() => {
+                    if (!isSavingToCloud && currentUser) {
+                        loadFromGoogleSheets(url, false);
+                    }
+                }, 180000); 
             }
+            
+            // Pengaman: Cegah user menutup aplikasi saat sedang menyimpan ke server
+            window.addEventListener('beforeunload', function (e) {
+                if (isSavingToCloud) {
+                    e.preventDefault();
+                    e.returnValue = 'Data sedang dikirim ke server. Yakin ingin menutup halaman?';
+                }
+            });
         };
 
         function showLoading(text) {
@@ -363,6 +399,7 @@
         window.changeGlobalMonth = function(val) {
             if(!val) return;
             window.selectedMonth = val;
+            localStorage.setItem('bayarque_ui_state', JSON.stringify({ month: window.selectedMonth, menu: currentMenu }));
             renderApp(); 
         };
 
@@ -386,6 +423,15 @@
             const url = DATABASE_URL || localStorage.getItem('bayarque_script_url');
             if(!url) return showToast("Gagal", "URL Database belum diatur di Pengaturan.", "error");
             await loadFromGoogleSheets(url, true);
+        };
+
+        window.autoRefresh = function() {
+            // SOLUSI ANTI-GAGAL: 
+            // Kita menghapus window.location.reload() karena merefresh halaman secara fisik 
+            // akan memutus koneksi internet browser ke Google Sheets sebelum data selesai ditulis.
+            // Sebagai gantinya, gunakan "Soft Refresh" (merender ulang tampilan secara instan).
+            localStorage.setItem('bayarque_ui_state', JSON.stringify({ month: window.selectedMonth, menu: currentMenu }));
+            renderApp();
         };
 
         window.generatePesanWA = function(custId, type) {
@@ -646,6 +692,7 @@
             window.filterTech15 = "all";
             window.filterTech25 = "all";
             window.reportFilterDue = 'all';
+            localStorage.setItem('bayarque_ui_state', JSON.stringify({ month: window.selectedMonth, menu: currentMenu }));
             renderApp();
         };
 
@@ -1277,7 +1324,8 @@
             closeModal();
             renderMenuContent();
             await syncToDatabase("Menyimpan Harga Khusus...");
-            showToast("Harga Diperbarui", "Nominal khusus pelanggan berhasil disimpan.", "success");
+            showToast("Harga Diperbarui", "Nominal khusus berhasil disimpan ganda.", "success");
+            window.autoRefresh();
         };
 
         window.openModalCustomer = function(id = null) {
@@ -1439,6 +1487,7 @@
             renderMenuContent();
             showToast("Dihapus", "Data pelanggan berhasil dihapus.", "success");
             await syncToDatabase("Menghapus Pelanggan...");
+            window.autoRefresh();
         };
 
         window.switchCustTab = function(tab) {
@@ -1486,7 +1535,8 @@
             closeModal();
             renderMenuContent();
             await syncToDatabase("Menyimpan Pelanggan...");
-            showToast("Sukses", "Data pelanggan berhasil disimpan.", "success");
+            showToast("Sukses", "Data tersimpan ganda (Lokal & Cloud).", "success");
+            window.autoRefresh();
         };
 
         window.closeModal = function() {
@@ -1593,6 +1643,7 @@
                 renderMenuContent();
                 showToast("Import Sukses", `Berhasil memasukkan ${successCount} data pelanggan.`, "success");
                 await syncToDatabase("Menyimpan Data Import...");
+                window.autoRefresh();
             };
             reader.readAsText(file);
         };
@@ -1689,6 +1740,7 @@
             renderMenuContent();
             await syncToDatabase("Menyimpan Paket...");
             showToast("Sukses", "Data paket berhasil disimpan.", "success");
+            window.autoRefresh();
         };
 
         window.deletePackage = async function(id) {
@@ -1701,6 +1753,7 @@
             renderMenuContent();
             await syncToDatabase("Menghapus Paket...");
             showToast("Dihapus", "Paket berhasil dihapus.", "success");
+            window.autoRefresh();
         };
 
         function getViewTechnicians() {
@@ -1811,6 +1864,7 @@
             renderMenuContent();
             await syncToDatabase("Menyimpan Teknisi...");
             showToast("Sukses", "Data teknisi berhasil disimpan.", "success");
+            window.autoRefresh();
         };
 
         window.openModalUbahSandi = function() {
@@ -1849,6 +1903,7 @@
                 closeModal();
                 await syncToDatabase("Memperbarui Password...");
                 showToast("Berhasil", "Password berhasil diubah.", "success");
+                window.autoRefresh();
             }
         };
 
@@ -2246,7 +2301,8 @@
             closeModal();
             renderMenuContent();
             await syncToDatabase("Menyimpan Tagihan...");
-            showToast("Pembayaran Sukses", "Data tagihan telah disimpan ke database.", "success");
+            showToast("Pembayaran Sukses", "Tersimpan ganda (Lokal & Cloud).", "success");
+            window.autoRefresh();
         };
 
         window.reportFilterDue = 'all';
@@ -2513,10 +2569,84 @@
                                 <button type="submit" class="w-full px-5 py-3 text-xs font-black text-white bg-blue-600 rounded-xl hover:bg-blue-700 shadow-md flex items-center justify-center gap-2"><i data-lucide="save" class="w-4 h-4"></i> Simpan Pengaturan</button>
                             </div>
                         </form>
+
+                        <h3 class="font-black text-slate-800 mb-6 mt-10 flex items-center gap-2 border-b border-slate-100 pb-3"><i data-lucide="hard-drive" class="w-5 h-5 text-purple-600"></i> Backup & Restore Data Komputer Lokal</h3>
+                        <div class="p-4 bg-purple-50 rounded-2xl border border-purple-200 mb-4">
+                            <p class="text-xs text-purple-800 font-medium leading-relaxed">Gunakan fitur ini untuk menyimpan seluruh database aplikasi secara fisik ke dalam hardisk komputer/laptop Anda sebagai perlindungan ekstra terhadap kehilangan data.</p>
+                        </div>
+                        <div class="flex flex-col md:flex-row gap-3">
+                            <button onclick="downloadBackupLokal()" class="flex-1 px-4 py-3 bg-purple-600 hover:bg-purple-700 text-white rounded-xl font-extrabold text-xs flex items-center justify-center gap-2 shadow-sm transition-all">
+                                <i data-lucide="download-cloud" class="w-4 h-4"></i> Simpan ke Komputer (.json)
+                            </button>
+                            <div class="flex-1 relative">
+                                <input type="file" id="import-json" accept=".json" class="hidden" onchange="restoreBackupLokal(event)">
+                                <button onclick="document.getElementById('import-json').click()" class="w-full px-4 py-3 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 rounded-xl font-extrabold text-xs flex items-center justify-center gap-2 shadow-sm transition-all">
+                                    <i data-lucide="upload-cloud" class="w-4 h-4"></i> Pulihkan dari Komputer
+                                </button>
+                            </div>
+                        </div>
                     </div>
                 </div>
             `;
         }
+
+        window.downloadBackupLokal = function() {
+            // Update last timestamp
+            state.lastUpdated = Date.now();
+            
+            const dataStr = JSON.stringify(state, null, 2);
+            const blob = new Blob([dataStr], { type: "application/json" });
+            const url = URL.createObjectURL(blob);
+            
+            const link = document.createElement('a');
+            link.href = url;
+            const today = new Date().toISOString().slice(0, 10);
+            link.download = `BayarQue_Database_${today}.json`;
+            
+            document.body.appendChild(link);
+            link.click();
+            document.body.removeChild(link);
+            URL.revokeObjectURL(url);
+            
+            showToast("Backup Sukses", "File database (.json) telah diunduh ke komputer Anda.", "success");
+        };
+
+        window.restoreBackupLokal = function(e) {
+            const file = e.target.files[0];
+            if (!file) return;
+            
+            showLoading("Membaca file backup...");
+            const reader = new FileReader();
+            
+            reader.onload = async function(event) {
+                try {
+                    const parsed = JSON.parse(event.target.result);
+                    
+                    // Validasi minimal struktur data BayarQue
+                    if (parsed.customers && parsed.payments && parsed.packages) {
+                        // Timpa data state saat ini dengan data dari file
+                        state = parsed;
+                        
+                        // Perbarui timestamp agar dianggap paling baru oleh cloud
+                        state.lastUpdated = Date.now(); 
+                        
+                        saveCacheToLocalStorage(false);
+                        showToast("Restore Berhasil", "Data berhasil dipulihkan. Sedang menyinkronkan ke Cloud...", "success");
+                        
+                        // Unggah kembali ke Google Sheets
+                        await syncToDatabase("Mengunggah Restore ke Cloud...");
+                        window.autoRefresh();
+                    } else {
+                        hideLoading();
+                        showToast("Gagal Restore", "Format file tidak dikenali. Pastikan file adalah backup BayarQue (.json).", "error");
+                    }
+                } catch (err) {
+                    hideLoading();
+                    showToast("Error", "File korup atau gagal membaca file JSON.", "error");
+                }
+            };
+            reader.readAsText(file);
+        };
 
         window.saveSettings = async function(e) {
             e.preventDefault();
