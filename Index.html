@@ -133,7 +133,7 @@
                 await fetch(url, {
                     method: 'POST',
                     mode: 'no-cors', 
-                    keepalive: true, 
+                    // HAPUS keepalive: true karena membatasi payload max 64KB yang membuat gagal simpan jika data besar
                     headers: { 'Content-Type': 'text/plain;charset=utf-8' },
                     body: JSON.stringify(state)
                 });
