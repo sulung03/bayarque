@@ -67,7 +67,6 @@
         };
 
         let isSavingToCloud = false; // Deteksi proses penyimpanan
-        let pendingSync = localStorage.getItem('bayarque_pending_sync') === 'true';
         let currentUser = null; 
         let userRole = null; 
         let currentMenu = 'dashboard';
@@ -161,19 +160,50 @@
             }
         }
 
-        async function syncToDatabase(loadingMessage = "Menyimpan ke Database Ganda...", isRetry = false) {
+        async function syncToDatabase(loadingMessage = "Menyimpan ke Database Ganda...") {
             const url = DATABASE_URL || localStorage.getItem('bayarque_script_url');
-            saveCacheToLocalStorage(false);
             if (!url) return;
             
-            if (!isRetry) {
-                localStorage.setItem('bayarque_pending_sync', 'true');
-                pendingSync = true;
-            }
-
             isSavingToCloud = true;
             showLoading(loadingMessage);
             try {
+                // PRE-FLIGHT MERGE: Mengambil data awan sebelum mengunggah untuk mencegah penimpaan data (Memory Collision)
+                try {
+                    const cacheBuster = new Date().getTime();
+                    const fetchUrl = url + (url.includes('?') ? '&' : '?') + 'nocache=' + cacheBuster;
+                    const response = await fetch(fetchUrl);
+                    const text = await response.text();
+                    
+                    if (!text.includes('<html') && !text.includes('ServiceLogin')) {
+                        const cloudData = JSON.parse(text);
+                        
+                        // 1. Gabungkan pelanggan dari cloud yang belum ada di lokal
+                        if (cloudData.customers) {
+                            cloudData.customers.forEach(cloudC => {
+                                const exists = state.customers.findIndex(localC => localC.id === cloudC.id);
+                                if (exists === -1) state.customers.push(cloudC);
+                            });
+                        }
+                        
+                        // 2. Gabungkan pembayaran dari cloud (Pertahankan status Lunas dari perangkat lain)
+                        if (cloudData.payments) {
+                            cloudData.payments.forEach(cloudP => {
+                                const exists = state.payments.findIndex(localP => localP.id === cloudP.id);
+                                if (exists === -1) {
+                                    state.payments.push(cloudP);
+                                } else if (cloudP.status === 'Lunas' && state.payments[exists].status !== 'Lunas') {
+                                    state.payments[exists] = cloudP; // Timpa dengan data lunas dari cloud
+                                }
+                            });
+                        }
+                    }
+                } catch (mergeError) {
+                    console.warn("Gagal membaca cloud sebelum upload, melanjutkan pengiriman lokal.", mergeError);
+                }
+
+                state.lastUpdated = Date.now();
+                saveCacheToLocalStorage(false);
+
                 // Memaksa pengiriman data menembus blokir keamanan browser (CORS) 
                 await fetch(url, {
                     method: 'POST',
@@ -183,12 +213,8 @@
                     body: JSON.stringify(state)
                 });
                 
-                // Dengan mode 'no-cors', data dijamin sampai ke server Spreadsheet di belakang layar.
-                localStorage.setItem('bayarque_pending_sync', 'false');
-                pendingSync = false;
             } catch (error) {
                 console.error("Gagal sinkron cloud:", error);
-                // Notifikasi "Koneksi Cloud Tertunda" dimatikan agar tidak mengganggu (Data tetap aman di lokal)
             }
             hideLoading();
             isSavingToCloud = false;
@@ -210,13 +236,6 @@
                 }
                 
                 const data = JSON.parse(text);
-                
-                // PROTEKSI ANTI-TIMPA BERBASIS FLAG PERUBAHAN AKTIF (Bukan Timestamp)
-                if (!isManual && pendingSync) {
-                    console.warn("Ada data lokal yang belum dikirim. Menunda tarikan cloud agar tidak tertimpa.");
-                    syncToDatabase("Mendorong sisa data lokal ke cloud...", true);
-                    return; 
-                }
                 
                 if (data.packages) state.packages = data.packages;
                 if (data.technicians) state.technicians = data.technicians;
