@@ -67,6 +67,7 @@
         };
 
         let isSavingToCloud = false; // Deteksi proses penyimpanan
+        let pendingSync = localStorage.getItem('bayarque_pending_sync') === 'true';
         let currentUser = null; 
         let userRole = null; 
         let currentMenu = 'dashboard';
@@ -160,11 +161,16 @@
             }
         }
 
-        async function syncToDatabase(loadingMessage = "Menyimpan ke Database Ganda...") {
+        async function syncToDatabase(loadingMessage = "Menyimpan ke Database Ganda...", isRetry = false) {
             const url = DATABASE_URL || localStorage.getItem('bayarque_script_url');
             saveCacheToLocalStorage(false);
             if (!url) return;
             
+            if (!isRetry) {
+                localStorage.setItem('bayarque_pending_sync', 'true');
+                pendingSync = true;
+            }
+
             isSavingToCloud = true;
             showLoading(loadingMessage);
             try {
@@ -178,6 +184,8 @@
                 });
                 
                 // Dengan mode 'no-cors', data dijamin sampai ke server Spreadsheet di belakang layar.
+                localStorage.setItem('bayarque_pending_sync', 'false');
+                pendingSync = false;
             } catch (error) {
                 console.error("Gagal sinkron cloud:", error);
                 // Notifikasi "Koneksi Cloud Tertunda" dimatikan agar tidak mengganggu (Data tetap aman di lokal)
@@ -203,23 +211,10 @@
                 
                 const data = JSON.parse(text);
                 
-                let cloudUpdated = data.lastUpdated || 0;
-                let localUpdated = state.lastUpdated || 0;
-                
-                // Pastikan format menjadi angka timestamp untuk perbandingan presisi
-                if (typeof cloudUpdated !== 'number') {
-                    const d = new Date(cloudUpdated).getTime();
-                    if (!isNaN(d)) cloudUpdated = d; else cloudUpdated = 0;
-                }
-                if (typeof localUpdated !== 'number') {
-                    const d = new Date(localUpdated).getTime();
-                    if (!isNaN(d)) localUpdated = d; else localUpdated = 0;
-                }
-
-                // PROTEKSI DATA: Mencegah timpaan data usang jika cloud gagal menyimpan sebelumnya
-                if (!isManual && localUpdated > cloudUpdated) {
-                    console.warn("Data lokal lebih baru. Menghindari timpa dari cloud.");
-                    syncToDatabase("Mendorong data lokal ke cloud...");
+                // PROTEKSI ANTI-TIMPA BERBASIS FLAG PERUBAHAN AKTIF (Bukan Timestamp)
+                if (!isManual && pendingSync) {
+                    console.warn("Ada data lokal yang belum dikirim. Menunda tarikan cloud agar tidak tertimpa.");
+                    syncToDatabase("Mendorong sisa data lokal ke cloud...", true);
                     return; 
                 }
                 
@@ -278,7 +273,7 @@
                     state.admin = data.admin;
                 }
                 
-                state.lastUpdated = cloudUpdated;
+                state.lastUpdated = data.lastUpdated || 0;
                 saveCacheToLocalStorage(true);
                 renderApp();
 
@@ -323,14 +318,21 @@
             if (url) {
                 loadFromGoogleSheets(url, false);
                 
-                // Tarik data diam-diam dari cloud setiap 3 menit agar perangkat lain terus update
+                // Tarik data diam-diam dari cloud setiap 20 detik agar perangkat lain terus update
                 setInterval(() => {
                     if (!isSavingToCloud && currentUser) {
                         loadFromGoogleSheets(url, false);
                     }
-                }, 180000); 
+                }, 20000); 
             }
             
+            // Pemicu Real-time saat layar HP nyala / buka tab kembali
+            document.addEventListener("visibilitychange", () => {
+                if (document.visibilityState === "visible" && currentUser && !isSavingToCloud && url) {
+                    loadFromGoogleSheets(url, false);
+                }
+            });
+
             // Pengaman: Cegah user menutup aplikasi saat sedang menyimpan ke server
             window.addEventListener('beforeunload', function (e) {
                 if (isSavingToCloud) {
